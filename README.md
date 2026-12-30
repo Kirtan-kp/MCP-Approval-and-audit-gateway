@@ -1,8 +1,8 @@
 # MCP Approval and Audit Gateway
 
 A gateway that checks every MCP tool call against a YAML policy before it reaches
-the server. Calls that need approval are **blocked** until the approval flow is
-built. There is no authentication yet, so run it only on your own machine.
+the server, and holds risky calls until a human approves them. Agents are not
+authenticated yet, so run it only on your own machine.
 
 ## Run
 
@@ -21,6 +21,18 @@ Rules live in `policy.yaml` (set `POLICY_FILE` to use another file). The first
 matching rule wins, and anything unmatched is denied. A `when` condition compares
 one numeric argument, for example `amount <= 5000`. Restart the gateway after
 editing the file.
+
+## Approvals
+
+1. The gateway prints the approval page address and a password at startup (or set
+   `APPROVER_PASSWORD`). The username is `approver`.
+2. Run `uv run python scripts/try_refund.py`. The refund is held.
+3. Approve it at http://127.0.0.1:8000/approvals.
+4. Run the script again. The refund runs once.
+
+An approval covers one requester, one tool and the exact arguments. It is spent
+before the call is forwarded, so a call that fails afterwards is never rerun
+automatically. Requests are stored, arguments included, in `approvals.db`.
 
 ## Test
 

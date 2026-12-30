@@ -61,6 +61,7 @@ class Decision:
     action: Action
     reason: str
     rule: int | None = None  # 1-based position in the file
+    expires_minutes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -81,7 +82,7 @@ class Policy:
                     )
                 if not matched:
                     continue
-            return Decision(rule.action, f"rule {number}", number)
+            return Decision(rule.action, f"rule {number}", number, rule.expires_minutes)
         return Decision(Action.DENY, "no rule allows this call")
 
 

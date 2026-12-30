@@ -3,6 +3,8 @@
 import json
 import logging
 import os
+import secrets
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 
@@ -10,19 +12,25 @@ import httpx2
 import uvicorn
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware import Middleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from mcp_gateway.policy import Action, Decision, Policy, load_policy
+from mcp_gateway import approval_page
+from mcp_gateway.approvals import Approval, ApprovalStore
+from mcp_gateway.policy import Action, Policy, load_policy
 
 logger = logging.getLogger("mcp_gateway")
 
 MAX_BODY_BYTES = 1_000_000
 # Anything else, such as resources or prompts, has no policy and is refused.
 ALLOWED_METHODS = {"server/discover", "tools/list", "tools/call"}
+# Until authentication exists, every caller counts as the same requester.
+REQUESTER = "local-agent"
+DEFAULT_APPROVAL_MINUTES = 15
 # Headers that describe one network hop, so they must not be copied across.
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -60,12 +68,17 @@ def reject_constant(name: str):
     raise ValueError(f"{name} is not valid JSON")
 
 
-def blocked(request_id, decision: Decision) -> JSONResponse:
+def approval_message(approval: Approval) -> str:
+    if approval.status == "denied":
+        return f"Blocked: a human denied this call (approval {approval.id}). Do not retry it."
+    return (
+        f"Waiting for human approval (approval {approval.id}). After it is approved, "
+        "call the same tool again with exactly the same arguments."
+    )
+
+
+def blocked(request_id, text: str) -> JSONResponse:
     """Answer as a failed tool call, so the agent can read why."""
-    if decision.action is Action.REQUIRE_APPROVAL:
-        text = "Blocked: this call needs human approval, which is not available yet."
-    else:
-        text = f"Blocked by policy: {decision.reason}."
     return JSONResponse({
         "jsonrpc": "2.0",
         "id": request_id,
@@ -77,7 +90,7 @@ def blocked(request_id, decision: Decision) -> JSONResponse:
     })
 
 
-def log_request(method, tool, status: int, started: float, decision=None) -> None:
+def log_request(method, tool, status: int, started: float, decision=None, approval=None) -> None:
     # Arguments are left out on purpose: they can hold secrets or personal data.
     logger.info(json.dumps({
         "method": method,
@@ -85,6 +98,8 @@ def log_request(method, tool, status: int, started: float, decision=None) -> Non
         "status": status,
         "decision": decision.action if decision else None,
         "rule": decision.rule if decision else None,
+        "approval": approval.id if approval else None,
+        "approval_status": approval.status if approval else None,
         "ms": round((time.perf_counter() - started) * 1000, 1),
     }))
 
@@ -115,6 +130,7 @@ async def handle(request: Request) -> Response:
 
     tool = None
     decision = None
+    approval = None
     if method == "tools/call":
         request_id = message.get("id")
         params = message.get("params")
@@ -125,9 +141,26 @@ async def handle(request: Request) -> Response:
         if not isinstance(tool, str) or not isinstance(arguments, dict):
             return error(400, "Malformed tool call")
         decision = request.app.state.policy.decide(tool, arguments)
-        if decision.action is not Action.ALLOW:
+        if decision.action is Action.DENY:
             log_request(method, tool, 200, started, decision)
-            return blocked(request_id, decision)
+            return blocked(request_id, f"Blocked by policy: {decision.reason}.")
+        if decision.action is Action.REQUIRE_APPROVAL:
+            # The approver sees only the arguments, so nothing else may affect the call.
+            if set(params) - {"name", "arguments", "_meta"}:
+                return error(400, "Unexpected parameters on a call that needs approval")
+            minutes = decision.expires_minutes or DEFAULT_APPROVAL_MINUTES
+            try:
+                approval = await run_in_threadpool(
+                    request.app.state.store.claim, REQUESTER, tool, arguments, minutes * 60
+                )
+            except sqlite3.Error:
+                logger.exception("Approval store failed")
+                log_request(method, tool, 503, started, decision)
+                return error(503, "Approval store unavailable, call blocked")
+            # "used" means this request just spent the approval.
+            if approval.status != "used":
+                log_request(method, tool, 200, started, decision, approval)
+                return blocked(request_id, approval_message(approval))
 
     client: httpx2.AsyncClient = request.app.state.client
     upstream_request = client.build_request(
@@ -140,10 +173,10 @@ async def handle(request: Request) -> Response:
     try:
         upstream = await client.send(upstream_request, stream=True)
     except httpx2.HTTPError:
-        log_request(method, tool, 502, started, decision)
+        log_request(method, tool, 502, started, decision, approval)
         return error(502, "Upstream MCP server unavailable")
 
-    log_request(method, tool, upstream.status_code, started, decision)
+    log_request(method, tool, upstream.status_code, started, decision, approval)
     return StreamingResponse(
         upstream.aiter_raw(),
         status_code=upstream.status_code,
@@ -152,7 +185,9 @@ async def handle(request: Request) -> Response:
     )
 
 
-def build_app(upstream_url: str, policy: Policy) -> Starlette:
+def build_app(
+    upstream_url: str, policy: Policy, store: ApprovalStore, approver_password: str
+) -> Starlette:
     @asynccontextmanager
     async def lifespan(app: Starlette):
         async with httpx2.AsyncClient(timeout=30, trust_env=False) as client:
@@ -160,12 +195,14 @@ def build_app(upstream_url: str, policy: Policy) -> Starlette:
             yield
 
     app = Starlette(
-        routes=[Route("/mcp", handle, methods=["POST"])],
+        routes=[Route("/mcp", handle, methods=["POST"]), *approval_page.routes],
         middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])],
         lifespan=lifespan,
     )
     app.state.upstream_url = upstream_url
     app.state.policy = policy
+    app.state.store = store
+    app.state.approver_password = approver_password
     return app
 
 
@@ -176,4 +213,10 @@ def main() -> None:
     upstream = os.environ.get("UPSTREAM_URL", "http://127.0.0.1:8001/mcp")
     # A missing or invalid policy stops startup: no policy, no gateway.
     policy = load_policy(os.environ.get("POLICY_FILE", "policy.yaml"))
-    uvicorn.run(build_app(upstream, policy), host="127.0.0.1", port=8000)
+    store = ApprovalStore(os.environ.get("APPROVALS_DB", "approvals.db"))
+    password = os.environ.get("APPROVER_PASSWORD")
+    if not password:
+        password = secrets.token_urlsafe(12)
+        print(f"Approver password for this run: {password}")
+    print(f"Approval page: http://127.0.0.1:8000/approvals (user: {approval_page.USERNAME})")
+    uvicorn.run(build_app(upstream, policy, store, password), host="127.0.0.1", port=8000)
