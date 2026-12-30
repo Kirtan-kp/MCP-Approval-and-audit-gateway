@@ -1,0 +1,11 @@
+# The first matching rule wins. Anything not matched is denied.
+default: deny
+rules:
+  - tool: get_order
+    action: allow
+  - tool: refund_order
+    when: "amount <= 5000"
+    action: require_approval
+    expires_minutes: 15
+  - tool: delete_customer
+    action: deny

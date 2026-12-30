@@ -1,0 +1,148 @@
+"""Decide whether a tool call is allowed, denied or needs approval.
+
+Anything the policy cannot judge with certainty is denied.
+"""
+
+import math
+import operator
+import re
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+import yaml
+
+
+class Action(StrEnum):
+    ALLOW = "allow"
+    DENY = "deny"
+    REQUIRE_APPROVAL = "require_approval"
+
+
+class PolicyError(ValueError):
+    """The policy file is invalid."""
+
+
+OPERATORS = {
+    "<=": operator.le, ">=": operator.ge, "==": operator.eq,
+    "<": operator.lt, ">": operator.gt,
+}
+# Conditions are parsed, never passed to eval().
+CONDITION = re.compile(r"\s*(\w+)\s*(<=|>=|==|<|>)\s*(-?\d+(?:\.\d+)?)\s*")
+
+
+@dataclass(frozen=True)
+class Condition:
+    field: str
+    op: str
+    limit: float
+
+    def check(self, arguments: dict) -> bool | None:
+        """Return True or False, or None if the argument cannot be compared."""
+        value = arguments.get(self.field)
+        # bool is a subclass of int in Python, so rule it out explicitly.
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return OPERATORS[self.op](value, self.limit)
+
+
+@dataclass(frozen=True)
+class Rule:
+    tool: str
+    action: Action
+    when: Condition | None = None
+    expires_minutes: int | None = None
+
+
+@dataclass(frozen=True)
+class Decision:
+    action: Action
+    reason: str
+    rule: int | None = None  # 1-based position in the file
+
+
+@dataclass(frozen=True)
+class Policy:
+    rules: tuple[Rule, ...]
+
+    def decide(self, tool: str, arguments: dict) -> Decision:
+        """The first matching rule wins. No match means deny."""
+        for number, rule in enumerate(self.rules, start=1):
+            if rule.tool != tool:
+                continue
+            if rule.when is not None:
+                matched = rule.when.check(arguments)
+                if matched is None:
+                    # Skipping could step past a deny rule, so stop here.
+                    return Decision(
+                        Action.DENY, f"'{rule.when.field}' is missing or not a number", number
+                    )
+                if not matched:
+                    continue
+            return Decision(rule.action, f"rule {number}", number)
+        return Decision(Action.DENY, "no rule allows this call")
+
+
+class UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that rejects repeated keys instead of keeping the last one."""
+
+    def construct_mapping(self, node, deep=False):
+        keys = [self.construct_object(key, deep=deep) for key, _ in node.value]
+        if len(keys) != len(set(map(str, keys))):
+            raise PolicyError(f"Repeated key on line {node.start_mark.line + 1}")
+        return super().construct_mapping(node, deep=deep)
+
+
+def parse_rule(number: int, raw: object) -> Rule:
+    def fail(message: str):
+        raise PolicyError(f"Rule {number}: {message}")
+
+    if not isinstance(raw, dict):
+        fail("must be a mapping")
+    # A typo such as "wen" would silently drop a condition, so reject it.
+    unknown = set(raw) - {"tool", "action", "when", "expires_minutes"}
+    if unknown:
+        fail(f"unknown keys {sorted(map(str, unknown))}")
+    tool = raw.get("tool")
+    if not isinstance(tool, str) or not tool:
+        fail("'tool' must be a non-empty string")
+    try:
+        action = Action(raw.get("action"))
+    except ValueError:
+        fail(f"'action' must be one of {[a.value for a in Action]}")
+
+    when = None
+    if "when" in raw:
+        match = CONDITION.fullmatch(str(raw["when"]))
+        if not match:
+            fail("'when' must look like: amount <= 5000")
+        field, op, limit = match.groups()
+        when = Condition(field, op, float(limit) if "." in limit else int(limit))
+
+    expires = raw.get("expires_minutes")
+    if "expires_minutes" in raw:
+        if action is not Action.REQUIRE_APPROVAL:
+            fail("'expires_minutes' only applies to require_approval")
+        if type(expires) is not int or expires <= 0:
+            fail("'expires_minutes' must be a positive whole number")
+    return Rule(tool, action, when, expires)
+
+
+def parse_policy(text: str) -> Policy:
+    try:
+        data = yaml.load(text, Loader=UniqueKeyLoader)
+    except yaml.YAMLError as exc:
+        raise PolicyError(f"Invalid YAML: {exc}") from exc
+    if not isinstance(data, dict) or set(data) != {"default", "rules"}:
+        raise PolicyError("Policy needs exactly two keys: default and rules")
+    if data["default"] != "deny":
+        raise PolicyError("'default' must be deny")
+    if not isinstance(data["rules"], list):
+        raise PolicyError("'rules' must be a list")
+    return Policy(tuple(parse_rule(n, raw) for n, raw in enumerate(data["rules"], start=1)))
+
+
+def load_policy(path: str | Path) -> Policy:
+    return parse_policy(Path(path).read_text(encoding="utf-8"))
