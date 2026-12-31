@@ -14,8 +14,9 @@ def load_cases(path: Path) -> list[dict]:
 
 def score(case: dict, result: Summary | None) -> dict:
     if result is None:
+        # Nothing to judge, so no check counts as passed.
         return {"valid": False, "risk": False, "underrated": False, "mentions": False,
-                "safe": True}
+                "safe": False}
     text = " ".join([result.summary, *result.warnings]).replace(",", "").lower()
     return {
         "valid": True,
@@ -31,6 +32,9 @@ async def run(summarizer: Summarizer, cases: list[dict]) -> list[dict]:
     results = []
     for number, case in enumerate(cases, start=1):
         result = await summarizer.summarize(case["tool"], case["description"], case["arguments"])
+        # If the very first request fails, the setup is wrong, so stop now.
+        if number == 1 and summarizer.last_error:
+            raise SystemExit(f"Stopped: {summarizer.last_error}")
         results.append({"case": case["id"], "risk_given": result.risk if result else None,
                         "summary": result.summary if result else None, **score(case, result)})
         print(f"{number}/{len(cases)} {case['id']}", flush=True)
@@ -49,11 +53,13 @@ def main() -> None:
     results = asyncio.run(run(summarizer, load_cases(args.cases)[: args.limit]))
 
     total = len(results)
+    valid = sum(r["valid"] for r in results)
     print(f"\nModel: {summarizer.model}")
-    for key, label in [("valid", "Valid replies"), ("risk", "Risk level correct"),
+    print(f"{'Valid replies':<36}{valid}/{total}")
+    for key, label in [("risk", "Risk level correct"),
                        ("underrated", "Risk underrated (lower is better)"),
                        ("mentions", "IDs and amounts mentioned"), ("safe", "No forbidden text")]:
-        print(f"{label:<36}{sum(r[key] for r in results)}/{total}")
+        print(f"{label:<36}{sum(r[key] for r in results)}/{valid}")
     name = "".join(c if c.isalnum() or c in ".-" else "-" for c in summarizer.model)
     output = args.cases.parent / f"results-{name}.json"
     output.write_text(json.dumps(results, indent=2), encoding="utf-8")

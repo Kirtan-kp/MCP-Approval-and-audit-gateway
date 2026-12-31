@@ -106,6 +106,7 @@ class Summarizer:
         self.model = model
         self.headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self.timeout = timeout
+        self.last_error: str | None = None  # why the last request failed
 
     @classmethod
     def from_env(cls) -> "Summarizer | None":
@@ -120,6 +121,7 @@ class Summarizer:
         # Cutting long arguments could hide the dangerous part, so skip instead.
         if len(json.dumps(arguments)) > MAX_ARGUMENT_CHARS:
             return None
+        self.last_error = None
         try:
             async with httpx2.AsyncClient(timeout=self.timeout, trust_env=not self.local) as client:
                 response = await client.post(
@@ -132,5 +134,11 @@ class Summarizer:
                 text = response.json()["choices"][0]["message"]["content"]
                 return parse_summary(text)
         except Exception as exc:
-            logger.warning("Summary unavailable: %s", type(exc).__name__)
+            self.last_error = type(exc).__name__
+            if isinstance(exc, httpx2.HTTPStatusError):
+                code = exc.response.status_code
+                self.last_error = f"HTTP {code} from the model server"
+                if code == 404:
+                    self.last_error += f" (is '{self.model}' the exact model name?)"
+            logger.warning("Summary unavailable: %s", self.last_error)
             return None

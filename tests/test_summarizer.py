@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mcp_gateway.evals import load_cases, score
+from mcp_gateway.evals import load_cases, run, score
 from mcp_gateway.summarizer import (
     RISKS,
     Summarizer,
@@ -68,3 +68,14 @@ def test_an_unreachable_model_gives_no_summary():
 def test_a_remote_model_must_use_https():
     with pytest.raises(ValueError):
         Summarizer("http://example.com/v1", "m", "key")
+
+
+def test_a_missing_reply_passes_no_check():
+    result = score({"risk": "low", "mentions": []}, None)
+    assert not any(result.values())
+
+
+def test_the_eval_stops_if_the_model_cannot_be_reached():
+    summarizer = Summarizer("http://127.0.0.1:1/v1", "none", timeout=1)
+    with pytest.raises(SystemExit, match="Stopped"):
+        asyncio.run(run(summarizer, CASES[:3]))
