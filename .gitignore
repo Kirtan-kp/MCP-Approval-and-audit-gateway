@@ -11,3 +11,5 @@ wheels/
 *.db
 *.head
 *.head.tmp
+# signing keys and password hashes
+/secrets/
