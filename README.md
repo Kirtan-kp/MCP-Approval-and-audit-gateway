@@ -98,6 +98,20 @@ Both models called about half the cases safer than labelled, so the design chang
 rules set the risk and the model only describes the call. The labels are this
 project's own rubric, not an independent standard.
 
+### Summaries after the change
+
+The new prompt asks only for a summary. One run per model, same 50 cases, counted
+out of all 50:
+
+| Measure | llama3.2:3b before | after | qwen2.5:3b before | after |
+| --- | --- | --- | --- | --- |
+| Usable replies | 49 | 43 | 50 | 50 |
+| IDs and amounts mentioned | 43 | 42 | 7 | 35 |
+
+qwen2.5 now names the IDs and amounts far more often. llama3.2 names them about as
+often as before but failed to give a usable reply 7 times, which the approver sees
+as "AI summary unavailable".
+
 ## Audit log
 
 ```sh
