@@ -54,6 +54,7 @@ class Rule:
     action: Action
     when: Condition | None = None
     expires_minutes: int | None = None
+    description: str = ""
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,10 @@ class Decision:
 @dataclass(frozen=True)
 class Policy:
     rules: tuple[Rule, ...]
+
+    def describe(self, tool: str) -> str:
+        """The operator's own words about a tool, never the server's."""
+        return next((r.description for r in self.rules if r.tool == tool and r.description), "")
 
     def decide(self, tool: str, arguments: dict) -> Decision:
         """The first matching rule wins. No match means deny."""
@@ -103,7 +108,7 @@ def parse_rule(number: int, raw: object) -> Rule:
     if not isinstance(raw, dict):
         fail("must be a mapping")
     # A typo such as "wen" would silently drop a condition, so reject it.
-    unknown = set(raw) - {"tool", "action", "when", "expires_minutes"}
+    unknown = set(raw) - {"tool", "action", "when", "expires_minutes", "description"}
     if unknown:
         fail(f"unknown keys {sorted(map(str, unknown))}")
     tool = raw.get("tool")
@@ -128,7 +133,10 @@ def parse_rule(number: int, raw: object) -> Rule:
             fail("'expires_minutes' only applies to require_approval")
         if type(expires) is not int or expires <= 0:
             fail("'expires_minutes' must be a positive whole number")
-    return Rule(tool, action, when, expires)
+    description = raw.get("description", "")
+    if not isinstance(description, str):
+        fail("'description' must be text")
+    return Rule(tool, action, when, expires, description)
 
 
 def parse_policy(text: str) -> Policy:

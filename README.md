@@ -57,6 +57,32 @@ An approval covers one requester, one tool and the exact arguments. It is spent
 before the call is forwarded, so a call that fails afterwards is never rerun
 automatically. Requests are stored, arguments included, in `approvals.db`.
 
+## AI summaries (optional)
+
+The approval page can show a short summary and risk level written by a language
+model. It is advice only: it never allows or denies a call, and the raw arguments
+stay on the page. It is off unless `LLM_MODEL` is set.
+
+With [Ollama](https://ollama.com), which runs on your computer (PowerShell):
+
+```powershell
+ollama pull llama3.2
+$env:LLM_MODEL = "llama3.2"
+uv run mcp-gateway
+```
+
+For another OpenAI-compatible API, also set `LLM_BASE_URL` (https) and
+`LLM_API_KEY`. Likely secrets, emails, phone and card fields are redacted first.
+Redaction is pattern-based and will miss things, so use a local model for
+sensitive data.
+
+Score a model against the 50 labelled cases in `evals/cases.jsonl`:
+
+```sh
+uv run eval-summaries --limit 5   # quick check
+uv run eval-summaries             # all 50
+```
+
 ## Tracing and failures
 
 Set `OTEL_CONSOLE=1` before starting the gateway to print OpenTelemetry spans.

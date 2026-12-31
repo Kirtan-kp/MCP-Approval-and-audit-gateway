@@ -25,6 +25,7 @@ from mcp_gateway import approval_page, auth
 from mcp_gateway.approvals import Approval, ApprovalStore, fingerprint
 from mcp_gateway.audit import AuditError
 from mcp_gateway.policy import Action, Policy, load_policy
+from mcp_gateway.summarizer import Summarizer
 from mcp_gateway.tracing import setup_tracing, tracer
 
 logger = logging.getLogger("mcp_gateway")
@@ -313,6 +314,7 @@ def build_app(
     store: ApprovalStore,
     secrets_dir: Path,
     timeout: float = 30,
+    summarizer: Summarizer | None = None,
 ) -> Starlette:
     @asynccontextmanager
     async def lifespan(app: Starlette):
@@ -329,6 +331,8 @@ def build_app(
     app.state.policy = policy
     app.state.store = store
     app.state.secrets_dir = secrets_dir
+    app.state.summarizer = summarizer
+    app.state.summaries = {}
     app.state.public_key = (secrets_dir / auth.PUBLIC_KEY).read_bytes()
     return app
 
@@ -353,5 +357,10 @@ def main() -> None:
     setup_tracing()
     print("Approval page: http://127.0.0.1:8000/approvals")
     timeout = float(os.environ.get("UPSTREAM_TIMEOUT", "30"))
-    app = build_app(upstream, policy, store, folder, timeout)
+    try:
+        summarizer = Summarizer.from_env()
+    except ValueError as exc:
+        raise SystemExit(f"Error: {exc}")
+    print(f"AI summaries: {summarizer.model if summarizer else 'off (set LLM_MODEL)'}")
+    app = build_app(upstream, policy, store, folder, timeout, summarizer)
     uvicorn.run(app, host="127.0.0.1", port=8000)

@@ -1,5 +1,6 @@
 """Web page where a human approves or denies pending calls."""
 
+import asyncio
 import base64
 import binascii
 import html
@@ -33,7 +34,7 @@ section {{ border: 1px solid #ccc; border-radius: 8px; padding: 1rem; margin: 1r
 pre {{ background: #f4f4f4; padding: .5rem; white-space: pre-wrap; word-break: break-all }}
 button {{ padding: .4rem 1rem; margin-right: .5rem }}
 </style></head><body><h1>Pending approvals</h1><p>Signed in as {approver}</p>{items}</body></html>"""
-ITEM = """<section><h2>{tool}</h2><p>Requested by {requester}, ID {id}</p><pre>{arguments}</pre>
+ITEM = """<section><h2>{tool}</h2><p>Requested by {requester}, ID {id}</p><pre>{arguments}</pre>{advice}
 <form method="post" action="/approvals/{id}">
 <button name="decision" value="approve">Approve</button>
 <button name="decision" value="deny">Deny</button></form></section>"""
@@ -60,6 +61,32 @@ def login_required() -> Response:
     )
 
 
+def advice(request: Request, approval) -> str:
+    """Start a summary in the background and show it once it is ready."""
+    state = request.app.state
+    if state.summarizer is None:
+        return ""
+    task = state.summaries.get(approval.id)
+    if task is None:
+        task = state.summaries[approval.id] = asyncio.create_task(
+            state.summarizer.summarize(
+                approval.tool,
+                state.policy.describe(approval.tool),
+                json.loads(approval.arguments),
+            )
+        )
+    if not task.done():
+        return "<p><em>AI summary is being written...</em></p>"
+    result = None if task.cancelled() or task.exception() else task.result()
+    if result is None:
+        return "<p><em>AI summary unavailable. Check the arguments.</em></p>"
+    warnings = "".join(f"<li>{html.escape(w)}</li>" for w in result.warnings)
+    return (
+        f"<p><strong>AI summary (can be wrong). Risk: {html.escape(result.risk)}</strong><br>"
+        f"{html.escape(result.summary)}</p><ul>{warnings}</ul>"
+    )
+
+
 async def list_pending(request: Request) -> Response:
     approver = await signed_in(request)
     if not approver:
@@ -70,6 +97,7 @@ async def list_pending(request: Request) -> Response:
             tool=html.escape(a.tool),
             requester=html.escape(a.requester),
             id=html.escape(a.id),
+            advice=advice(request, a),
             # json.dumps escapes non-ASCII, so lookalike characters are visible.
             arguments=html.escape(json.dumps(json.loads(a.arguments), indent=2)),
         )

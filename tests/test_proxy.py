@@ -26,6 +26,7 @@ from mcp_gateway.approvals import ApprovalStore
 from mcp_gateway.demo_server import build_server
 from mcp_gateway.policy import load_policy
 from mcp_gateway.proxy import MAX_BODY_BYTES, build_app
+from mcp_gateway.summarizer import Summary
 
 
 POLICY = load_policy(Path(__file__).parent.parent / "policy.yaml")
@@ -336,3 +337,39 @@ def test_a_slow_server_gives_unknown_outcome_and_no_leaked_token(tmp_path, secre
     last = db.execute("SELECT data FROM audit ORDER BY seq DESC LIMIT 1").fetchone()[0]
     db.close()
     assert json.loads(last)["result"] == "unknown"
+
+
+class FakeSummarizer:
+    def __init__(self, result):
+        self.result = result
+        self.calls = []
+
+    async def summarize(self, tool, description, arguments):
+        self.calls.append((tool, description, arguments))
+        return self.result
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (Summary("Refunds <b>A100</b>.", "low", ()), "Refunds &lt;b&gt;A100&lt;/b&gt;."),
+        (None, "AI summary unavailable"),
+    ],
+)
+def test_the_summary_only_advises(tmp_path, secrets_dir, result, expected):
+    fake = FakeSummarizer(result)
+    store = ApprovalStore(tmp_path / "llm.db")
+    with serve(build_server().streamable_http_app()) as upstream:
+        app = build_app(upstream, POLICY, store, secrets_dir, summarizer=fake)
+        with serve(app) as url:
+            pending = approval_id(call(url, "refund_order", REFUND))
+            web("GET", url, "/approvals", auth=LOGIN)
+            page = web("GET", url, "/approvals", auth=LOGIN).text
+            still_held = call(url, "refund_order", REFUND)
+            decide(url, pending, "approve")
+            ran = call(url, "refund_order", REFUND)
+
+    assert expected in page
+    assert still_held.is_error and not ran.is_error
+    assert len(fake.calls) == 1
+    assert fake.calls[0][1].startswith("Refund part")
