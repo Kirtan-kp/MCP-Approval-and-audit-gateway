@@ -1,5 +1,7 @@
 """A tiny shop MCP server with one safe tool and two risky ones."""
 
+import os
+
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -42,4 +44,5 @@ def build_server() -> MCPServer:
 
 
 def main() -> None:
-    build_server().run(transport="streamable-http", port=PORT)
+    host = os.environ.get("DEMO_HOST", "127.0.0.1")
+    build_server().run(transport="streamable-http", host=host, port=PORT)

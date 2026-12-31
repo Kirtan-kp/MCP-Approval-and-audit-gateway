@@ -363,4 +363,5 @@ def main() -> None:
         raise SystemExit(f"Error: {exc}") from exc
     print(f"AI summaries: {summarizer.model if summarizer else 'off (set LLM_MODEL)'}")
     app = build_app(upstream, policy, store, folder, timeout, summarizer)
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    # Only a container, whose port is published to localhost, should widen this.
+    uvicorn.run(app, host=os.environ.get("GATEWAY_HOST", "127.0.0.1"), port=8000)

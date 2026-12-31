@@ -16,6 +16,8 @@ import httpx2
 logger = logging.getLogger("mcp_gateway")
 
 MAX_ARGUMENT_CHARS = 4000
+# Addresses on this computer. The last one is how a container reaches its host.
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "host.docker.internal")
 RISKS = ("low", "medium", "high")
 REDACTED = "[REDACTED]"
 SENSITIVE_KEY = re.compile(
@@ -97,7 +99,7 @@ def parse_summary(text: str) -> Summary | None:
 class Summarizer:
     def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 60):
         parts = urlsplit(base_url)
-        self.local = parts.hostname in ("127.0.0.1", "localhost")
+        self.local = parts.hostname in LOCAL_HOSTS
         if not self.local and parts.scheme != "https":
             raise ValueError("A remote LLM_BASE_URL must use https")
         self.url = base_url.rstrip("/") + "/chat/completions"

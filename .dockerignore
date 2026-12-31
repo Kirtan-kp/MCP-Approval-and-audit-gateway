@@ -1,0 +1,8 @@
+.git
+.venv
+secrets
+*.db
+*.head
+*.head.tmp
+*.patch
+__pycache__

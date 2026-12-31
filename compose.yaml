@@ -1,0 +1,37 @@
+services:
+  shop:
+    build: .
+    command: demo-shop
+    environment:
+      DEMO_HOST: 0.0.0.0
+    # No published port, and a network with no way out: only the gateway reaches it.
+    networks: [backend]
+
+  gateway:
+    build: .
+    # Creates signing keys on the first start.
+    command: sh -c "test -f /data/secrets/public.pem || gateway-admin init; exec mcp-gateway"
+    environment:
+      GATEWAY_HOST: 0.0.0.0
+      UPSTREAM_URL: http://shop:8001/mcp
+      APPROVALS_DB: /data/approvals.db
+      SECRETS_DIR: /data/secrets
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - data:/data
+    networks: [backend, frontend]
+    depends_on: [shop]
+
+networks:
+  backend:
+    internal: true
+  frontend:
+
+volumes:
+  data:
