@@ -4,13 +4,14 @@ import json
 import logging
 import math
 import os
-import secrets
 import sqlite3
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx2
 import uvicorn
+from opentelemetry import trace
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -20,24 +21,25 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from mcp_gateway import approval_page
+from mcp_gateway import approval_page, auth
 from mcp_gateway.approvals import Approval, ApprovalStore, fingerprint
 from mcp_gateway.audit import AuditError
 from mcp_gateway.policy import Action, Policy, load_policy
+from mcp_gateway.tracing import setup_tracing, tracer
 
 logger = logging.getLogger("mcp_gateway")
 
 MAX_BODY_BYTES = 1_000_000
 # Anything else, such as resources or prompts, has no policy and is refused.
 ALLOWED_METHODS = {"server/discover", "tools/list", "tools/call"}
-# Until authentication exists, every caller counts as the same requester.
-REQUESTER = "local-agent"
 DEFAULT_APPROVAL_MINUTES = 15
 # Headers that describe one network hop, so they must not be copied across.
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length",
 }
+# Credentials meant for the gateway must not reach the server behind it.
+PRIVATE_HEADERS = {"authorization", "cookie"}
 
 
 def forwardable(headers) -> dict[str, str]:
@@ -110,7 +112,8 @@ async def forward_tool_call(
     await run_in_threadpool(audit.write, "forwarded", **facts)
 
     try:
-        upstream = await request.app.state.client.send(upstream_request)
+        with tracer.start_as_current_span("mcp.upstream"):
+            upstream = await request.app.state.client.send(upstream_request)
     except (httpx2.ConnectError, httpx2.ConnectTimeout):
         result, response = "not_sent", error(502, "Upstream MCP server unavailable")
     except httpx2.HTTPError:
@@ -154,7 +157,7 @@ def blocked(request_id, text: str) -> JSONResponse:
 
 def log_request(method, tool, status: int, started: float, decision=None, approval=None) -> None:
     # Arguments are left out on purpose: they can hold secrets or personal data.
-    logger.info(json.dumps({
+    fields = {
         "method": method,
         "tool": tool,
         "status": status,
@@ -163,10 +166,32 @@ def log_request(method, tool, status: int, started: float, decision=None, approv
         "approval": approval.id if approval else None,
         "approval_status": approval.status if approval else None,
         "ms": round((time.perf_counter() - started) * 1000, 1),
-    }))
+    }
+    span = trace.get_current_span()
+    for key, value in fields.items():
+        if value is not None and key != "ms":
+            span.set_attribute(f"gateway.{key}", value)
+    logger.info(json.dumps(fields))
 
 
 async def handle(request: Request) -> Response:
+    with tracer.start_as_current_span("mcp.request") as span:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        requester = None
+        if scheme.lower() == "bearer":
+            requester = auth.verify_token(token, request.app.state.public_key)
+        if requester is None:
+            span.set_attribute("gateway.status", 401)
+            return JSONResponse(
+                {"error": "A valid bearer token is required"},
+                401,
+                {"WWW-Authenticate": 'Bearer realm="mcp-gateway"'},
+            )
+        span.set_attribute("gateway.requester", requester)
+        return await handle_authenticated(request, requester)
+
+
+async def handle_authenticated(request: Request, requester: str) -> Response:
     started = time.perf_counter()
     # Agents do not send Origin. Refusing it blocks calls from web pages.
     if "origin" in request.headers:
@@ -193,12 +218,19 @@ async def handle(request: Request) -> Response:
         log_request(None, None, 404, started)
         return error(404, "Method not supported by this gateway")
 
+    # Routers may act on these headers, so they must agree with what is checked.
+    params = message.get("params")
+    name = params.get("name") if isinstance(params, dict) else None
+    if request.headers.get("mcp-method", method) != method or (
+        method == "tools/call" and request.headers.get("mcp-name", name) != name
+    ):
+        return error(400, "Headers do not match the request body")
+
     tool = None
     decision = None
     approval = None
     if method == "tools/call":
         request_id = message.get("id")
-        params = message.get("params")
         if not isinstance(request_id, (str, int)) or not isinstance(params, dict):
             return error(400, "Malformed tool call")
         tool = params.get("name")
@@ -207,9 +239,9 @@ async def handle(request: Request) -> Response:
             return error(400, "Malformed tool call")
         decision = request.app.state.policy.decide(tool, arguments)
         facts = {
-            "requester": REQUESTER,
+            "requester": requester,
             "tool": tool,
-            "call": fingerprint(REQUESTER, tool, arguments),
+            "call": fingerprint(requester, tool, arguments),
             "rule": decision.rule,
         }
         if decision.action is Action.DENY:
@@ -229,7 +261,7 @@ async def handle(request: Request) -> Response:
             minutes = decision.expires_minutes or DEFAULT_APPROVAL_MINUTES
             try:
                 approval = await run_in_threadpool(
-                    request.app.state.store.claim, REQUESTER, tool, arguments, minutes * 60
+                    request.app.state.store.claim, requester, tool, arguments, minutes * 60
                 )
             except (sqlite3.Error, AuditError):
                 logger.exception("Approval store failed")
@@ -246,7 +278,10 @@ async def handle(request: Request) -> Response:
         request.app.state.upstream_url,
         # Send what was checked, not the original bytes.
         content=json.dumps(message).encode(),
-        headers=forwardable(request.headers),
+        headers={
+            k: v for k, v in forwardable(request.headers).items()
+            if k.lower() not in PRIVATE_HEADERS
+        },
     )
     if method == "tools/call":
         facts["approval"] = approval.id if approval else None
@@ -273,11 +308,15 @@ async def handle(request: Request) -> Response:
 
 
 def build_app(
-    upstream_url: str, policy: Policy, store: ApprovalStore, approver_password: str
+    upstream_url: str,
+    policy: Policy,
+    store: ApprovalStore,
+    secrets_dir: Path,
+    timeout: float = 30,
 ) -> Starlette:
     @asynccontextmanager
     async def lifespan(app: Starlette):
-        async with httpx2.AsyncClient(timeout=30, trust_env=False) as client:
+        async with httpx2.AsyncClient(timeout=timeout, trust_env=False) as client:
             app.state.client = client
             yield
 
@@ -289,7 +328,8 @@ def build_app(
     app.state.upstream_url = upstream_url
     app.state.policy = policy
     app.state.store = store
-    app.state.approver_password = approver_password
+    app.state.secrets_dir = secrets_dir
+    app.state.public_key = (secrets_dir / auth.PUBLIC_KEY).read_bytes()
     return app
 
 
@@ -305,9 +345,13 @@ def main() -> None:
         store.audit.verify()
     except AuditError as exc:
         raise SystemExit(f"Refusing to start, the audit log failed verification: {exc}")
-    password = os.environ.get("APPROVER_PASSWORD")
-    if not password:
-        password = secrets.token_urlsafe(12)
-        print(f"Approver password for this run: {password}")
-    print(f"Approval page: http://127.0.0.1:8000/approvals (user: {approval_page.USERNAME})")
-    uvicorn.run(build_app(upstream, policy, store, password), host="127.0.0.1", port=8000)
+    folder = auth.secrets_dir()
+    if not (folder / auth.PUBLIC_KEY).exists():
+        raise SystemExit("No keys found. Run: uv run gateway-admin init")
+    if not auth.read_approvers(folder):
+        print("No approvers yet. Run: uv run gateway-admin add-approver <name>")
+    setup_tracing()
+    print("Approval page: http://127.0.0.1:8000/approvals")
+    timeout = float(os.environ.get("UPSTREAM_TIMEOUT", "30"))
+    app = build_app(upstream, policy, store, folder, timeout)
+    uvicorn.run(app, host="127.0.0.1", port=8000)

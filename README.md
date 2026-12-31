@@ -1,13 +1,20 @@
 # MCP Approval and Audit Gateway
 
 A gateway that checks every MCP tool call against a YAML policy before it reaches
-the server, and holds risky calls until a human approves them. Agents are not
-authenticated yet, so run it only on your own machine.
+the server, and holds risky calls until a human approves them. It serves plain
+HTTP, so run it only on your own machine.
+
+## Set up once
+
+```sh
+uv sync
+uv run gateway-admin init                  # signing keys in secrets/
+uv run gateway-admin add-approver meera    # asks for a password
+```
 
 ## Run
 
 ```sh
-uv sync
 uv run demo-shop     # terminal 1, port 8001
 uv run mcp-gateway   # terminal 2, port 8000
 ```
@@ -22,17 +29,42 @@ matching rule wins, and anything unmatched is denied. A `when` condition compare
 one numeric argument, for example `amount <= 5000`. Restart the gateway after
 editing the file.
 
+## Identity
+
+Every call to `/mcp` needs `Authorization: Bearer <token>`. Create a token for an
+agent (valid 8 hours) and keep it in an environment variable:
+
+```powershell
+$env:GATEWAY_TOKEN = uv run gateway-admin token shop-agent   # PowerShell
+```
+
+```sh
+export GATEWAY_TOKEN=$(uv run gateway-admin token shop-agent)  # macOS, Linux
+```
+
+The token's name is the requester in approvals, logs and audit records. An
+approver with the same name cannot approve it. The gateway checks tokens with the
+public key only. This development issuer is not an OAuth server: in production,
+tokens would come from a company identity provider.
+
 ## Approvals
 
-1. The gateway prints the approval page address and a password at startup (or set
-   `APPROVER_PASSWORD`). The username is `approver`.
-2. Run `uv run python scripts/try_refund.py`. The refund is held.
-3. Approve it at http://127.0.0.1:8000/approvals.
-4. Run the script again. The refund runs once.
+1. Run `uv run python scripts/try_refund.py`. The refund is held.
+2. Sign in at http://127.0.0.1:8000/approvals as your approver and approve it.
+3. Run the script again. The refund runs once.
 
 An approval covers one requester, one tool and the exact arguments. It is spent
 before the call is forwarded, so a call that fails afterwards is never rerun
 automatically. Requests are stored, arguments included, in `approvals.db`.
+
+## Tracing and failures
+
+Set `OTEL_CONSOLE=1` before starting the gateway to print OpenTelemetry spans.
+Spans carry the requester, tool and decision, never arguments.
+
+If the database or audit log cannot be used, tool calls are blocked. If the server
+does not answer within `UPSTREAM_TIMEOUT` seconds (default 30), the outcome is
+recorded as unknown and the call is not retried.
 
 ## Audit log
 

@@ -13,7 +13,15 @@ import httpx2
 import pytest
 import uvicorn
 from mcp import Client
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
+from mcp_gateway import auth
 from mcp_gateway.approvals import ApprovalStore
 from mcp_gateway.demo_server import build_server
 from mcp_gateway.policy import load_policy
@@ -53,21 +61,46 @@ def database(sql):
 
 DB_PATHS = []
 PASSWORD = "test-password"
-LOGIN = ("approver", PASSWORD)
+LOGIN = ("meera", PASSWORD)
+SPANS = InMemorySpanExporter()
+_provider = TracerProvider()
+_provider.add_span_processor(SimpleSpanProcessor(SPANS))
+trace.set_tracer_provider(_provider)
+TOKENS = {}
+
+
+def bearer(name="shop-agent"):
+    return {"Authorization": f"Bearer {TOKENS[name]}"}
+
+
+class BearerToken(httpx2.Auth):
+    def auth_flow(self, request):
+        request.headers["Authorization"] = bearer()["Authorization"]
+        yield request
+
+
+@pytest.fixture(autouse=True)
+def secrets_dir(tmp_path):
+    folder = tmp_path / "secrets"
+    auth.create_keys(folder)
+    auth.add_approver(folder, "meera", PASSWORD)
+    auth.add_approver(folder, "shop-agent", PASSWORD)
+    TOKENS["shop-agent"] = auth.issue_token(folder, "shop-agent")
+    return folder
 
 
 @pytest.fixture
-def gateway_url(tmp_path):
+def gateway_url(tmp_path, secrets_dir):
     DB_PATHS.append(tmp_path / "approvals.db")
     store = ApprovalStore(tmp_path / "approvals.db")
     with serve(build_server().streamable_http_app()) as upstream:
-        with serve(build_app(upstream, POLICY, store, PASSWORD)) as url:
+        with serve(build_app(upstream, POLICY, store, secrets_dir)) as url:
             yield url
 
 
 def call(url, name, arguments):
     async def run():
-        async with Client(url) as client:
+        async with Client(url, auth=BearerToken()) as client:
             return await client.call_tool(name, arguments)
 
     return asyncio.run(run())
@@ -142,6 +175,7 @@ def test_nothing_runs_once_the_audit_log_is_tampered_with(gateway_url):
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "get_order", "arguments": {"order_id": "A100"}},
         },
+        headers=bearer(),
         trust_env=False,
     )
     assert response.status_code == 503
@@ -167,7 +201,7 @@ def test_tool_call_goes_through_gateway_and_is_logged(gateway_url, caplog):
     caplog.set_level(logging.INFO, logger="mcp_gateway")
 
     async def run():
-        async with Client(gateway_url) as client:
+        async with Client(gateway_url, auth=BearerToken()) as client:
             tools = await client.list_tools()
             result = await client.call_tool("get_order", {"order_id": "A100"})
             return client.protocol_version, tools, result
@@ -187,7 +221,7 @@ def test_tool_call_goes_through_gateway_and_is_logged(gateway_url, caplog):
 
 def test_blocked_calls_never_reach_the_server(gateway_url):
     async def run():
-        async with Client(gateway_url) as client:
+        async with Client(gateway_url, auth=BearerToken()) as client:
             results = [
                 await client.call_tool(name, args)
                 for name, args in [
@@ -221,12 +255,84 @@ def test_blocked_calls_never_reach_the_server(gateway_url):
     ],
 )
 def test_bad_requests_are_rejected(gateway_url, kwargs, status):
+    kwargs["headers"] = bearer() | kwargs.get("headers", {})
     response = httpx2.post(gateway_url, trust_env=False, **kwargs)
     assert response.status_code == status
 
 
-def test_unreachable_upstream_returns_502(tmp_path):
+def test_unreachable_upstream_returns_502(tmp_path, secrets_dir):
     store = ApprovalStore(tmp_path / "approvals.db")
-    with serve(build_app("http://127.0.0.1:1/mcp", POLICY, store, "x")) as url:
-        response = httpx2.post(url, json={"method": "tools/list"}, trust_env=False)
+    with serve(build_app("http://127.0.0.1:1/mcp", POLICY, store, secrets_dir)) as url:
+        response = httpx2.post(
+            url, json={"method": "tools/list"}, headers=bearer(), trust_env=False
+        )
     assert response.status_code == 502
+
+
+GET_ORDER = {
+    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+    "params": {"name": "get_order", "arguments": {"order_id": "A100"}},
+}
+
+
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer nonsense"}])
+def test_calls_without_a_valid_token_are_refused(gateway_url, headers):
+    response = httpx2.post(gateway_url, json=GET_ORDER, headers=headers, trust_env=False)
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"].startswith("Bearer")
+
+
+def test_nobody_can_approve_their_own_request(gateway_url):
+    pending = approval_id(call(gateway_url, "refund_order", REFUND))
+    base = gateway_url.removesuffix("/mcp")
+    response = web(
+        "POST", gateway_url, f"/approvals/{pending}",
+        auth=("shop-agent", PASSWORD), data={"decision": "approve"}, headers={"Origin": base},
+    )
+    assert response.status_code == 403
+    assert call(gateway_url, "refund_order", REFUND).is_error
+
+
+def test_headers_must_match_the_body(gateway_url):
+    headers = bearer() | {"Mcp-Name": "delete_customer"}
+    response = httpx2.post(gateway_url, json=GET_ORDER, headers=headers, trust_env=False)
+    assert response.status_code == 400
+
+
+def test_calls_are_traced_without_arguments(gateway_url):
+    SPANS.clear()
+    call(gateway_url, "get_order", {"order_id": "A100"})
+    spans = [s for s in SPANS.get_finished_spans() if s.name.startswith("mcp.")]
+    attributes = [dict(s.attributes) for s in spans]
+    assert any(
+        a.get("gateway.tool") == "get_order" and a.get("gateway.requester") == "shop-agent"
+        for a in attributes
+    )
+    assert "A100" not in str(attributes)
+
+
+def test_a_broken_database_blocks_calls(gateway_url):
+    DB_PATHS[-1].write_bytes(b"this is not a database" * 100)
+    response = httpx2.post(gateway_url, json=GET_ORDER, headers=bearer(), trust_env=False)
+    assert response.status_code == 503
+
+
+def test_a_slow_server_gives_unknown_outcome_and_no_leaked_token(tmp_path, secrets_dir):
+    seen = {}
+
+    async def slow(request):
+        seen.update(request.headers)
+        await asyncio.sleep(1)
+        return JSONResponse({})
+
+    store = ApprovalStore(tmp_path / "slow.db")
+    with serve(Starlette(routes=[Route("/mcp", slow, methods=["POST"])])) as upstream:
+        with serve(build_app(upstream, POLICY, store, secrets_dir, timeout=0.2)) as url:
+            response = httpx2.post(url, json=GET_ORDER, headers=bearer(), trust_env=False)
+
+    assert "Outcome unknown" in response.json()["result"]["content"][0]["text"]
+    assert "authorization" not in seen
+    db = sqlite3.connect(tmp_path / "slow.db")
+    last = db.execute("SELECT data FROM audit ORDER BY seq DESC LIMIT 1").fetchone()[0]
+    db.close()
+    assert json.loads(last)["result"] == "unknown"

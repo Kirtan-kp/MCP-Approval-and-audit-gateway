@@ -4,7 +4,6 @@ import base64
 import binascii
 import html
 import json
-import secrets
 import sqlite3
 
 from starlette.concurrency import run_in_threadpool
@@ -12,9 +11,10 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+from mcp_gateway import auth
+from mcp_gateway.approvals import SelfApproval
 from mcp_gateway.audit import AuditError
 
-USERNAME = "approver"
 # Arguments come from the agent, so treat them as hostile: no scripts, no framing.
 HEADERS = {
     "Content-Security-Policy": (
@@ -32,23 +32,26 @@ body {{ font-family: sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0
 section {{ border: 1px solid #ccc; border-radius: 8px; padding: 1rem; margin: 1rem 0 }}
 pre {{ background: #f4f4f4; padding: .5rem; white-space: pre-wrap; word-break: break-all }}
 button {{ padding: .4rem 1rem; margin-right: .5rem }}
-</style></head><body><h1>Pending approvals</h1>{items}</body></html>"""
+</style></head><body><h1>Pending approvals</h1><p>Signed in as {approver}</p>{items}</body></html>"""
 ITEM = """<section><h2>{tool}</h2><p>Requested by {requester}, ID {id}</p><pre>{arguments}</pre>
 <form method="post" action="/approvals/{id}">
 <button name="decision" value="approve">Approve</button>
 <button name="decision" value="deny">Deny</button></form></section>"""
 
 
-def is_approver(request: Request) -> bool:
+async def signed_in(request: Request) -> str | None:
+    """Return the approver's name if the Basic login is correct."""
     scheme, _, encoded = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "basic":
-        return False
+        return None
     try:
-        given = base64.b64decode(encoded, validate=True)
-    except binascii.Error:
-        return False
-    expected = f"{USERNAME}:{request.app.state.approver_password}".encode()
-    return secrets.compare_digest(given, expected)
+        name, _, password = base64.b64decode(encoded, validate=True).decode().partition(":")
+    except (binascii.Error, UnicodeDecodeError):
+        return None
+    ok = await run_in_threadpool(
+        auth.check_password, request.app.state.secrets_dir, name, password
+    )
+    return name if ok else None
 
 
 def login_required() -> Response:
@@ -58,7 +61,8 @@ def login_required() -> Response:
 
 
 async def list_pending(request: Request) -> Response:
-    if not is_approver(request):
+    approver = await signed_in(request)
+    if not approver:
         return login_required()
     approvals = await run_in_threadpool(request.app.state.store.pending)
     items = "".join(
@@ -71,11 +75,14 @@ async def list_pending(request: Request) -> Response:
         )
         for a in approvals
     )
-    return HTMLResponse(PAGE.format(items=items or "<p>Nothing waiting.</p>"), headers=HEADERS)
+    return HTMLResponse(PAGE.format(
+        approver=html.escape(approver), items=items or "<p>Nothing waiting.</p>"
+    ), headers=HEADERS)
 
 
 async def decide(request: Request) -> Response:
-    if not is_approver(request):
+    approver = await signed_in(request)
+    if not approver:
         return login_required()
     # The browser resends the password automatically, even for a form on another
     # site. Only accept posts that came from this page.
@@ -90,8 +97,10 @@ async def decide(request: Request) -> Response:
             request.app.state.store.decide,
             request.path_params["approval_id"],
             decision == "approve",
-            USERNAME,
+            approver,
         )
+    except SelfApproval:
+        return PlainTextResponse("You cannot approve your own request", 403)
     except (sqlite3.Error, AuditError):
         return PlainTextResponse("Audit log unavailable, nothing was changed", 503)
     if not changed:
