@@ -19,6 +19,9 @@ class Action(StrEnum):
     REQUIRE_APPROVAL = "require_approval"
 
 
+RISKS = ("low", "medium", "high")
+
+
 class PolicyError(ValueError):
     """The policy file is invalid."""
 
@@ -55,6 +58,8 @@ class Rule:
     when: Condition | None = None
     expires_minutes: int | None = None
     description: str = ""
+    risk: str = "high"  # shown to the approver; high unless the operator says otherwise
+    high_when: Condition | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +73,16 @@ class Decision:
 @dataclass(frozen=True)
 class Policy:
     rules: tuple[Rule, ...]
+
+    def risk(self, tool: str, arguments: dict) -> str:
+        """How risky a call is, from the rules alone. Any doubt means high."""
+        decision = self.decide(tool, arguments)
+        if decision.action is not Action.REQUIRE_APPROVAL:
+            return "high"
+        rule = self.rules[decision.rule - 1]
+        if rule.high_when and rule.high_when.check(arguments) is not False:
+            return "high"
+        return rule.risk
 
     def describe(self, tool: str) -> str:
         """The operator's own words about a tool, never the server's."""
@@ -108,7 +123,8 @@ def parse_rule(number: int, raw: object) -> Rule:
     if not isinstance(raw, dict):
         fail("must be a mapping")
     # A typo such as "wen" would silently drop a condition, so reject it.
-    unknown = set(raw) - {"tool", "action", "when", "expires_minutes", "description"}
+    unknown = set(raw) - {"tool", "action", "when", "expires_minutes", "description",
+                          "risk", "high_when"}
     if unknown:
         fail(f"unknown keys {sorted(map(str, unknown))}")
     tool = raw.get("tool")
@@ -119,13 +135,22 @@ def parse_rule(number: int, raw: object) -> Rule:
     except ValueError:
         fail(f"'action' must be one of {[a.value for a in Action]}")
 
-    when = None
-    if "when" in raw:
-        match = CONDITION.fullmatch(str(raw["when"]))
+    def condition(key: str) -> Condition | None:
+        if key not in raw:
+            return None
+        match = CONDITION.fullmatch(str(raw[key]))
         if not match:
-            fail("'when' must look like: amount <= 5000")
+            fail(f"'{key}' must look like: amount <= 5000")
         field, op, limit = match.groups()
-        when = Condition(field, op, float(limit) if "." in limit else int(limit))
+        return Condition(field, op, float(limit) if "." in limit else int(limit))
+
+    when = condition("when")
+    high_when = condition("high_when")
+    risk = raw.get("risk", "high")
+    if risk not in RISKS:
+        fail(f"'risk' must be one of {list(RISKS)}")
+    if action is not Action.REQUIRE_APPROVAL and {"risk", "high_when"} & set(raw):
+        fail("'risk' and 'high_when' only apply to require_approval")
 
     expires = raw.get("expires_minutes")
     if "expires_minutes" in raw:
@@ -136,7 +161,7 @@ def parse_rule(number: int, raw: object) -> Rule:
     description = raw.get("description", "")
     if not isinstance(description, str):
         fail("'description' must be text")
-    return Rule(tool, action, when, expires, description)
+    return Rule(tool, action, when, expires, description, risk, high_when)
 
 
 def parse_policy(text: str) -> Policy:

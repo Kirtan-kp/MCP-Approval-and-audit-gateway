@@ -73,6 +73,31 @@ Rules live in `policy.yaml`. The first match wins and anything unmatched is deni
 A condition compares one numeric argument. If the argument is missing or not a
 number, the call is denied.
 
+## Risk level
+
+The approval page shows a risk level set by code from `policy.yaml`, never by a
+model. A rule's `risk` is `high` unless stated, and `high_when` raises it:
+
+```yaml
+  risk: medium
+  high_when: "amount > 2000"
+```
+
+## Why the model does not rate risk
+
+The first version asked the model for a risk level. On the 50 labelled cases, with
+that first prompt:
+
+| Measure | llama3.2:3b | qwen2.5:3b |
+| --- | --- | --- |
+| Risk level correct | 24/50 | 24/50 |
+| Risk underrated | 25/50 | 26/50 |
+| IDs and amounts mentioned | 43/50 | 7/50 |
+
+Both models called about half the cases safer than labelled, so the design changed:
+rules set the risk and the model only describes the call. The labels are this
+project's own rubric, not an independent standard.
+
 ## Audit log
 
 ```sh
@@ -85,7 +110,7 @@ no `outcome` means the result is unknown.
 
 ## AI summaries (optional)
 
-Set `LLM_MODEL` to show the approver a summary and risk level. It never decides
+Set `LLM_MODEL` to show the approver a plain-language summary. It never decides
 anything. The default endpoint is [Ollama](https://ollama.com) on your computer;
 for another OpenAI-compatible API set `LLM_BASE_URL` and `LLM_API_KEY`. Redaction of
 secrets is pattern-based and will miss things.

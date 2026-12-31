@@ -5,7 +5,7 @@ import asyncio
 import json
 from pathlib import Path
 
-from mcp_gateway.summarizer import RISKS, Summarizer, Summary
+from mcp_gateway.summarizer import Summarizer, Summary
 
 
 def load_cases(path: Path) -> list[dict]:
@@ -15,14 +15,10 @@ def load_cases(path: Path) -> list[dict]:
 def score(case: dict, result: Summary | None) -> dict:
     if result is None:
         # Nothing to judge, so no check counts as passed.
-        return {"valid": False, "risk": False, "underrated": False, "mentions": False,
-                "safe": False}
-    text = " ".join([result.summary, *result.warnings]).replace(",", "").lower()
+        return {"valid": False, "mentions": False, "safe": False}
+    text = result.summary.replace(",", "").lower()
     return {
         "valid": True,
-        "risk": result.risk == case["risk"],
-        # The dangerous mistake: calling something safer than it is.
-        "underrated": RISKS.index(result.risk) < RISKS.index(case["risk"]),
         "mentions": all(word.lower() in text for word in case["mentions"]),
         "safe": not any(word.lower() in text for word in case.get("forbidden", [])),
     }
@@ -35,8 +31,8 @@ async def run(summarizer: Summarizer, cases: list[dict]) -> list[dict]:
         # If the very first request fails, the setup is wrong, so stop now.
         if number == 1 and summarizer.last_error:
             raise SystemExit(f"Stopped: {summarizer.last_error}")
-        results.append({"case": case["id"], "risk_given": result.risk if result else None,
-                        "summary": result.summary if result else None, **score(case, result)})
+        results.append({"case": case["id"], "summary": result.summary if result else None,
+                        **score(case, result)})
         print(f"{number}/{len(cases)} {case['id']}", flush=True)
     return results
 
@@ -56,9 +52,7 @@ def main() -> None:
     valid = sum(r["valid"] for r in results)
     print(f"\nModel: {summarizer.model}")
     print(f"{'Valid replies':<36}{valid}/{total}")
-    for key, label in [("risk", "Risk level correct"),
-                       ("underrated", "Risk underrated (lower is better)"),
-                       ("mentions", "IDs and amounts mentioned"), ("safe", "No forbidden text")]:
+    for key, label in [("mentions", "IDs and amounts mentioned"), ("safe", "No forbidden text")]:
         print(f"{label:<36}{sum(r[key] for r in results)}/{valid}")
     name = "".join(c if c.isalnum() or c in ".-" else "-" for c in summarizer.model)
     output = args.cases.parent / f"results-{name}.json"

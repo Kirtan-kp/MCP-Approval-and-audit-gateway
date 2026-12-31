@@ -351,7 +351,7 @@ class FakeSummarizer:
 @pytest.mark.parametrize(
     ("result", "expected"),
     [
-        (Summary("Refunds <b>A100</b>.", "low", ()), "Refunds &lt;b&gt;A100&lt;/b&gt;."),
+        (Summary("Refunds <b>A100</b>."), "Refunds &lt;b&gt;A100&lt;/b&gt;."),
         (None, "AI summary unavailable"),
     ],
 )
@@ -369,6 +369,7 @@ def test_the_summary_only_advises(tmp_path, secrets_dir, result, expected):
             ran = call(url, "refund_order", REFUND)
 
     assert expected in page
+    assert "Risk (from policy): medium" in page
     assert still_held.is_error and not ran.is_error
     assert len(fake.calls) == 1
     assert fake.calls[0][1].startswith("Refund part")

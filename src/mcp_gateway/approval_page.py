@@ -38,6 +38,7 @@ button {{ padding: .4rem 1rem; margin-right: .5rem }}
 </style></head><body><h1>Pending approvals</h1>
 <p>Signed in as {approver}</p>{items}</body></html>"""
 ITEM = """<section><h2>{tool}</h2><p>Requested by {requester}, ID {id}</p>
+<p><strong>Risk (from policy): {risk}</strong></p>
 <pre>{arguments}</pre>{advice}
 <form method="post" action="/approvals/{id}">
 <button name="decision" value="approve">Approve</button>
@@ -84,11 +85,7 @@ def advice(request: Request, approval) -> str:
     result = None if task.cancelled() or task.exception() else task.result()
     if result is None:
         return "<p><em>AI summary unavailable. Check the arguments.</em></p>"
-    warnings = "".join(f"<li>{html.escape(w)}</li>" for w in result.warnings)
-    return (
-        f"<p><strong>AI summary (can be wrong). Risk: {html.escape(result.risk)}</strong><br>"
-        f"{html.escape(result.summary)}</p><ul>{warnings}</ul>"
-    )
+    return f"<p><strong>AI summary (can be wrong)</strong><br>{html.escape(result.summary)}</p>"
 
 
 async def list_pending(request: Request) -> Response:
@@ -102,6 +99,7 @@ async def list_pending(request: Request) -> Response:
             requester=html.escape(a.requester),
             id=html.escape(a.id),
             advice=advice(request, a),
+            risk=request.app.state.policy.risk(a.tool, json.loads(a.arguments)),
             # json.dumps escapes non-ASCII, so lookalike characters are visible.
             arguments=html.escape(json.dumps(json.loads(a.arguments), indent=2)),
         )

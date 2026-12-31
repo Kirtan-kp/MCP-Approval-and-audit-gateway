@@ -6,7 +6,6 @@ import pytest
 
 from mcp_gateway.evals import load_cases, run, score
 from mcp_gateway.summarizer import (
-    RISKS,
     Summarizer,
     Summary,
     build_messages,
@@ -37,27 +36,23 @@ def test_private_cases_send_nothing_private():
 
 def test_the_cases_are_well_formed():
     assert len(CASES) == len({c["id"] for c in CASES}) == 50
-    assert {c["risk"] for c in CASES} == set(RISKS)
+    assert {c["risk"] for c in CASES} == {"low", "medium", "high"}
 
 
-@pytest.mark.parametrize(
-    "reply",
-    ["", "sure!", "{}", "[1]", '{"summary": "x", "risk": "none"}',
-     '{"summary": "x", "risk": "low", "warnings": "no"}', '{"summary": "", "risk": "low"}'],
-)
+@pytest.mark.parametrize("reply", ["", "sure!", "{}", "[1]", '{"summary": ""}', '{"summary": 5}'])
 def test_bad_replies_are_discarded(reply):
     assert parse_summary(reply) is None
 
 
 def test_a_fenced_reply_is_accepted():
     reply = '```json\n{"summary": "Refunds A100.", "risk": "medium", "warnings": []}\n```'
-    assert parse_summary(reply) == Summary("Refunds A100.", "medium", ())
+    assert parse_summary(reply) == Summary("Refunds A100.")
 
 
-def test_scoring_flags_an_underrated_risk():
-    case = {"risk": "high", "mentions": ["5000"]}
-    result = score(case, Summary("Refund of 5,000 rupees.", "low", ()))
-    assert result["underrated"] and result["mentions"] and not result["risk"]
+def test_scoring_checks_ids_and_amounts():
+    case = {"mentions": ["A100", "5000"]}
+    assert score(case, Summary("Refund 5,000 rupees on A100."))["mentions"]
+    assert not score(case, Summary("Refund an order."))["mentions"]
 
 
 def test_an_unreachable_model_gives_no_summary():
@@ -71,7 +66,7 @@ def test_a_remote_model_must_use_https():
 
 
 def test_a_missing_reply_passes_no_check():
-    result = score({"risk": "low", "mentions": []}, None)
+    result = score({"mentions": []}, None)
     assert not any(result.values())
 
 

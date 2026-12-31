@@ -6,6 +6,8 @@ rules:
   - tool: refund_order
     when: "amount <= 5000"
     action: require_approval
+    risk: medium
+    high_when: "amount > 2000"
     description: "Refund part or all of an order, in rupees"
     expires_minutes: 15
   - tool: delete_customer

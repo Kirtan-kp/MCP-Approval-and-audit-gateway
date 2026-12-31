@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -54,3 +55,27 @@ def test_invalid_rules_are_rejected(rules):
 def test_default_allow_is_rejected():
     with pytest.raises(PolicyError):
         parse_policy("default: allow\nrules: []\n")
+
+
+CASES = Path(__file__).parent.parent / "evals" / "cases.jsonl"
+REFUNDS = [
+    case for case in map(json.loads, CASES.read_text(encoding="utf-8").splitlines())
+    if case["tool"] == "refund_order" and case["arguments"]["amount"] <= 5000
+]
+
+
+@pytest.mark.parametrize("case", REFUNDS, ids=lambda case: case["id"])
+def test_policy_risk_matches_the_labelled_refunds(case):
+    assert POLICY.risk("refund_order", case["arguments"]) == case["risk"]
+
+
+def test_risk_is_high_whenever_in_doubt():
+    policy = parse_policy(
+        "default: deny\nrules:\n"
+        "  - {tool: a, action: require_approval}\n"
+        "  - {tool: b, action: require_approval, risk: low, high_when: 'amount > 10'}\n"
+    )
+    assert policy.risk("a", {}) == "high"
+    assert policy.risk("b", {"amount": 5}) == "low"
+    assert policy.risk("b", {"amount": "5"}) == "high"
+    assert policy.risk("unknown", {}) == "high"
