@@ -92,7 +92,9 @@ class ApprovalStore:
         """Approve or deny a pending request. False if it is no longer pending."""
         now = self.clock()
         with self.audit.transaction() as db:
-            row = db.execute("SELECT requester FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+            row = db.execute(
+                "SELECT requester FROM approvals WHERE id = ?", (approval_id,)
+            ).fetchone()
             if approve and row and row["requester"].casefold() == approver.casefold():
                 raise SelfApproval
             # The expiry window restarts when the human decides.

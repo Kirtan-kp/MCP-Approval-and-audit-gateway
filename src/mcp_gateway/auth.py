@@ -134,4 +134,4 @@ def main() -> None:
             add_approver(folder, args.name, getpass.getpass("New password: "))
             print(f"Approver {args.name} saved")
     except (ValueError, FileNotFoundError) as exc:
-        raise SystemExit(f"Error: {exc}")
+        raise SystemExit(f"Error: {exc}") from exc

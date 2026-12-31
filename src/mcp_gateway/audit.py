@@ -143,7 +143,7 @@ def main() -> None:
     try:
         count, head = log.verify()
     except AuditError as exc:
-        raise SystemExit(f"FAILED: {exc}")
+        raise SystemExit(f"FAILED: {exc}") from exc
     with log.transaction() as db:
         for row in db.execute("SELECT * FROM audit ORDER BY seq"):
             when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["at"]))

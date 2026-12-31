@@ -6,7 +6,12 @@ import pytest
 
 from mcp_gateway.evals import load_cases, score
 from mcp_gateway.summarizer import (
-    RISKS, Summarizer, Summary, build_messages, parse_summary, redact,
+    RISKS,
+    Summarizer,
+    Summary,
+    build_messages,
+    parse_summary,
+    redact,
 )
 
 CASES = load_cases(Path(__file__).parent.parent / "evals" / "cases.jsonl")

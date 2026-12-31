@@ -348,7 +348,7 @@ def main() -> None:
     try:
         store.audit.verify()
     except AuditError as exc:
-        raise SystemExit(f"Refusing to start, the audit log failed verification: {exc}")
+        raise SystemExit(f"Refusing to start, the audit log is invalid: {exc}") from exc
     folder = auth.secrets_dir()
     if not (folder / auth.PUBLIC_KEY).exists():
         raise SystemExit("No keys found. Run: uv run gateway-admin init")
@@ -360,7 +360,7 @@ def main() -> None:
     try:
         summarizer = Summarizer.from_env()
     except ValueError as exc:
-        raise SystemExit(f"Error: {exc}")
+        raise SystemExit(f"Error: {exc}") from exc
     print(f"AI summaries: {summarizer.model if summarizer else 'off (set LLM_MODEL)'}")
     app = build_app(upstream, policy, store, folder, timeout, summarizer)
     uvicorn.run(app, host="127.0.0.1", port=8000)

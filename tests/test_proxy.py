@@ -1,7 +1,7 @@
 import asyncio
 import json
-import re
 import logging
+import re
 import socket
 import sqlite3
 import threading
@@ -27,7 +27,6 @@ from mcp_gateway.demo_server import build_server
 from mcp_gateway.policy import load_policy
 from mcp_gateway.proxy import MAX_BODY_BYTES, build_app
 from mcp_gateway.summarizer import Summary
-
 
 POLICY = load_policy(Path(__file__).parent.parent / "policy.yaml")
 

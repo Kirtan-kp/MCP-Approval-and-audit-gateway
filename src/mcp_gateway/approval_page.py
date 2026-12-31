@@ -29,12 +29,16 @@ PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="5">
 <title>Pending approvals</title>
 <style>
-body {{ font-family: sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem }}
+body {{ font-family: sans-serif; max-width: 40rem; margin: 2rem auto;
+        padding: 0 1rem }}
 section {{ border: 1px solid #ccc; border-radius: 8px; padding: 1rem; margin: 1rem 0 }}
-pre {{ background: #f4f4f4; padding: .5rem; white-space: pre-wrap; word-break: break-all }}
+pre {{ background: #f4f4f4; padding: .5rem; white-space: pre-wrap;
+       word-break: break-all }}
 button {{ padding: .4rem 1rem; margin-right: .5rem }}
-</style></head><body><h1>Pending approvals</h1><p>Signed in as {approver}</p>{items}</body></html>"""
-ITEM = """<section><h2>{tool}</h2><p>Requested by {requester}, ID {id}</p><pre>{arguments}</pre>{advice}
+</style></head><body><h1>Pending approvals</h1>
+<p>Signed in as {approver}</p>{items}</body></html>"""
+ITEM = """<section><h2>{tool}</h2><p>Requested by {requester}, ID {id}</p>
+<pre>{arguments}</pre>{advice}
 <form method="post" action="/approvals/{id}">
 <button name="decision" value="approve">Approve</button>
 <button name="decision" value="deny">Deny</button></form></section>"""
