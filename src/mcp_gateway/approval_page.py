@@ -5,11 +5,14 @@ import binascii
 import html
 import json
 import secrets
+import sqlite3
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
+
+from mcp_gateway.audit import AuditError
 
 USERNAME = "approver"
 # Arguments come from the agent, so treat them as hostile: no scripts, no framing.
@@ -82,9 +85,15 @@ async def decide(request: Request) -> Response:
     decision = form.get("decision")
     if decision not in ("approve", "deny"):
         return PlainTextResponse("Unknown decision", 400)
-    changed = await run_in_threadpool(
-        request.app.state.store.decide, request.path_params["approval_id"], decision == "approve"
-    )
+    try:
+        changed = await run_in_threadpool(
+            request.app.state.store.decide,
+            request.path_params["approval_id"],
+            decision == "approve",
+            USERNAME,
+        )
+    except (sqlite3.Error, AuditError):
+        return PlainTextResponse("Audit log unavailable, nothing was changed", 503)
     if not changed:
         return PlainTextResponse("This request expired or was already decided", 409)
     return RedirectResponse("/approvals", 303)

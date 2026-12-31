@@ -3,6 +3,7 @@ import json
 import re
 import logging
 import socket
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -42,12 +43,22 @@ def serve(app):
         thread.join(timeout=10)
 
 
+def database(sql):
+    db = sqlite3.connect(DB_PATHS[-1])
+    with db:
+        rows = db.execute(sql).fetchall()
+    db.close()
+    return rows
+
+
+DB_PATHS = []
 PASSWORD = "test-password"
 LOGIN = ("approver", PASSWORD)
 
 
 @pytest.fixture
 def gateway_url(tmp_path):
+    DB_PATHS.append(tmp_path / "approvals.db")
     store = ApprovalStore(tmp_path / "approvals.db")
     with serve(build_server().streamable_http_app()) as upstream:
         with serve(build_app(upstream, POLICY, store, PASSWORD)) as url:
@@ -104,6 +115,36 @@ def test_denied_refund_does_not_run(gateway_url):
     first = call(gateway_url, "refund_order", REFUND)
     decide(gateway_url, approval_id(first), "deny")
     assert "denied" in call(gateway_url, "refund_order", REFUND).content[0].text
+
+
+def test_the_whole_story_of_a_refund_is_audited(gateway_url):
+    first = call(gateway_url, "refund_order", REFUND)
+    decide(gateway_url, approval_id(first), "approve")
+    call(gateway_url, "refund_order", REFUND)
+    call(gateway_url, "delete_customer", {"customer_id": "C1"})
+
+    rows = database("SELECT event, data FROM audit ORDER BY seq")
+    assert [event for event, _ in rows] == [
+        "approval_requested", "approved", "approval_used",
+        "forwarded", "outcome", "denied_by_policy",
+    ]
+    assert json.loads(rows[4][1])["result"] == "succeeded"
+    assert not any("A100" in data for _, data in rows)
+
+
+def test_nothing_runs_once_the_audit_log_is_tampered_with(gateway_url):
+    call(gateway_url, "get_order", {"order_id": "A100"})
+    database("DELETE FROM audit WHERE event = 'outcome'")
+
+    response = httpx2.post(
+        gateway_url,
+        json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_order", "arguments": {"order_id": "A100"}},
+        },
+        trust_env=False,
+    )
+    assert response.status_code == 503
 
 
 def test_approval_page_is_protected(gateway_url):
@@ -170,6 +211,7 @@ def test_blocked_calls_never_reach_the_server(gateway_url):
     ("kwargs", "status"),
     [
         ({"content": b"not json"}, 400),
+        ({"content": b'{"method": "tools/list", "x": 1e400}'}, 400),
         ({"content": b'{"method": "tools/list", "method": "tools/call"}'}, 400),
         ({"json": {"method": "resources/read"}}, 404),
         ({"json": {"method": "tools/call", "id": 1, "params": {"name": 5}}}, 400),

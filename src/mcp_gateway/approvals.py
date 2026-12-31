@@ -1,13 +1,13 @@
 """Store approval requests. One approval allows one exact call, once."""
 
 import hashlib
-import json
 import secrets
 import sqlite3
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+
+from mcp_gateway.audit import AuditLog, canonical
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS approvals (
@@ -34,11 +34,6 @@ class Approval:
     expires_at: float
 
 
-def canonical(value) -> str:
-    """One spelling per value, so key order does not change the fingerprint."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
 def fingerprint(requester: str, tool: str, arguments: dict) -> str:
     return hashlib.sha256(canonical([requester, tool, arguments]).encode()).hexdigest()
 
@@ -49,22 +44,10 @@ def to_approval(row: sqlite3.Row) -> Approval:
 
 class ApprovalStore:
     def __init__(self, path: str | Path, clock=time.time):
-        self.path = str(path)
+        self.audit = AuditLog(path, clock)
         self.clock = clock
-        with self.transaction() as db:
+        with self.audit.transaction() as db:
             db.execute(SCHEMA)
-
-    @contextmanager
-    def transaction(self):
-        """A write transaction. Only one can run at a time, across processes."""
-        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        try:
-            db.execute("BEGIN IMMEDIATE")
-            yield db
-            db.execute("COMMIT")
-        finally:
-            db.close()  # closing without COMMIT rolls back
 
     def claim(self, requester: str, tool: str, arguments: dict, ttl_seconds: int) -> Approval:
         """Find or create the request for this exact call.
@@ -74,7 +57,7 @@ class ApprovalStore:
         """
         key = fingerprint(requester, tool, arguments)
         now = self.clock()
-        with self.transaction() as db:
+        with self.audit.transaction() as db:
             row = db.execute(
                 "SELECT * FROM approvals WHERE fingerprint = ? AND status != 'used' "
                 "AND expires_at > ?",
@@ -88,25 +71,38 @@ class ApprovalStore:
                      ttl_seconds, now, now + ttl_seconds),
                 )
                 row = db.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+                self._record(db, "approval_requested", row)
             elif row["status"] == "approved":
                 db.execute("UPDATE approvals SET status = 'used' WHERE id = ?", (row["id"],))
                 row = db.execute("SELECT * FROM approvals WHERE id = ?", (row["id"],)).fetchone()
+                self._record(db, "approval_used", row)
             return to_approval(row)
 
-    def decide(self, approval_id: str, approve: bool) -> bool:
+    def _record(self, db, event: str, row: sqlite3.Row, **extra) -> None:
+        self.audit.record(
+            db, event, approval=row["id"], requester=row["requester"],
+            tool=row["tool"], call=row["fingerprint"], **extra,
+        )
+
+    def decide(self, approval_id: str, approve: bool, approver: str = "approver") -> bool:
         """Approve or deny a pending request. False if it is no longer pending."""
         now = self.clock()
-        with self.transaction() as db:
+        with self.audit.transaction() as db:
             # The expiry window restarts when the human decides.
             cursor = db.execute(
                 "UPDATE approvals SET status = ?, expires_at = ? + ttl_seconds "
                 "WHERE id = ? AND status = 'pending' AND expires_at > ?",
                 ("approved" if approve else "denied", now, approval_id, now),
             )
-            return cursor.rowcount == 1
+            if cursor.rowcount != 1:
+                return False
+            row = db.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+            event = "approved" if approve else "rejected"
+            self._record(db, event, row, approver=approver)
+            return True
 
     def pending(self) -> list[Approval]:
-        with self.transaction() as db:
+        with self.audit.transaction() as db:
             rows = db.execute(
                 "SELECT * FROM approvals WHERE status = 'pending' AND expires_at > ? "
                 "ORDER BY created_at",

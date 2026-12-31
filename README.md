@@ -34,6 +34,25 @@ An approval covers one requester, one tool and the exact arguments. It is spent
 before the call is forwarded, so a call that fails afterwards is never rerun
 automatically. Requests are stored, arguments included, in `approvals.db`.
 
+## Audit log
+
+Every approval step, policy denial and forwarded call is recorded in
+`approvals.db`. Each record includes the hash of the one before it, and the newest
+hash is also saved in `approvals.db.head`.
+
+```sh
+uv run verify-audit
+```
+
+The gateway refuses to start if the log fails verification, and blocks tool calls
+if records are removed while it runs. Verification is what catches an edit to an
+older record. Someone who can rewrite both files can still forge the log, so copy
+the newest hash somewhere else if that matters.
+
+Records hold a hash of the arguments, not the arguments. A `forwarded` record with
+no `outcome` means the result is unknown. Repeated calls while a request is still
+waiting or rejected are not recorded again.
+
 ## Test
 
 ```sh
