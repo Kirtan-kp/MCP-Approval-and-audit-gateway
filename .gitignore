@@ -13,3 +13,4 @@ wheels/
 *.head.tmp
 # signing keys and password hashes
 /secrets/
+evals/results-*.json
